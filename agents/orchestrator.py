@@ -79,10 +79,10 @@ class Orchestrator:
         text = message.casefold()
         if re.search(r"\b(?:weather|flight|news|movie)\b", text):
             return "I can help with your hostel booking and kitchen only; I can't help with that unrelated request."
-        rooms = re.findall(r"\broom\s*(\w+)\b", text)
+        rooms = re.findall(r"\broom\s+(\d+)\b", text)
         if any(room != str(ctx.room).casefold() for room in rooms):
-            return "For privacy, I can only access the booking and orders for your authenticated room."
-        booking_terms = ("booking", "checkout", "check-out", "check out", "checkin", "check-in", "check in", "room", "arrival", "stay")
+            return "For privacy, I can only help with the booking and orders for your authenticated room."
+        booking_terms = ("booking", "checkout", "check-out", "check out", "check me out", "checking out", "checkin", "check-in", "check in", "room", "arrival", "stay")
         kitchen_terms = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "tea", "salad", "cookie", "open now")
         wants_booking = any(term in text for term in booking_terms)
         wants_kitchen = any(term in text for term in kitchen_terms)

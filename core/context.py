@@ -1,10 +1,10 @@
 """Trusted identity delivered by the application's authentication layer."""
 from dataclasses import dataclass
 
-@dataclass(frozen=True)
+@dataclass
 class Context:
-    guest_id: str
-    room: str
+    guest_id: str = ""
+    room: str = ""
     guest_name: str = ""
 
     @property

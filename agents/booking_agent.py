@@ -25,9 +25,11 @@ class BookingAgent:
         booking = self._call("get_booking", {"guest_id": ctx.guest_id, "room": str(ctx.room)}, invoke_tool)
         if booking.get("error"):
             return booking["error"]
-        action_match = re.search(r"\b(?:check\s*out|check[- ]?out|checking\s*out|check\s*in|check[- ]?in|checking\s*[- ]?in)\b", text)
-        # “When is my checkout?” is a read, not an action.
-        action_requested = bool(action_match) and not bool(re.search(r"\b(?:when|what|which|date)\b.{0,30}\b(?:checkout|check[- ]?out)\b", text))
+        checkout_match = re.search(r"\b(?:check\s*me\s*out|checking\s*out|check\s*out|check[- ]?out|checkout)\b", text)
+        checkin_match = re.search(r"\b(?:checking\s*in|check\s*in|check[- ]?in|checkin)\b", text)
+        action_match = checkout_match or checkin_match
+        read_request = bool(re.search(r"\b(?:when|what|which|date|where)\b.{0,40}\b(?:checkout|check.?out|checkin|check.?in)\b", text))
+        action_requested = bool(action_match) and not read_request
         if action_requested:
             action = "checkout" if re.search(r"\bout\b", action_match.group(0)) else "checkin"
             expected = "checked-in" if action == "checkout" else "booked"
