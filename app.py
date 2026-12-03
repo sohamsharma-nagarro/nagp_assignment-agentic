@@ -1,17 +1,21 @@
-"""Minimal CLI; identity comes from the authenticated app session, not guest text."""
+"""Minimal interactive CLI using a verified app/session context."""
 import os
 from agents.orchestrator import Orchestrator
 from core.context import Context
 
 
 def main():
+    try:
+        ctx = Context(
+            guest_id=os.getenv("HOSTEL_GUEST_ID", ""),
+            room=os.getenv("HOSTEL_ROOM", ""),
+            guest_name=os.getenv("HOSTEL_GUEST_NAME", ""),
+        )
+        ctx.validate()
+    except ValueError as exc:
+        raise SystemExit(str(exc) + "\nSet HOSTEL_GUEST_ID, HOSTEL_ROOM, and HOSTEL_GUEST_NAME.")
+
     bot = Orchestrator()
-    # Demo login profile. A real application must populate these from its verified session.
-    # Chat messages cannot modify this context.
-    ctx = Context(
-        guest_id=os.getenv("HOSTEL_GUEST_ID", "G006"),
-        room=os.getenv("HOSTEL_ROOM", "222"),
-    )
     print(f"Sunrise Hostel concierge for room {ctx.room}. Type 'quit' to leave.")
     while True:
         try:
@@ -19,7 +23,7 @@ def main():
         except (EOFError, KeyboardInterrupt):
             print()
             break
-        if message.lower() in {"quit", "exit"}:
+        if message.casefold() in {"quit", "exit"}:
             break
         print("Concierge:", bot.route(message, ctx))
 

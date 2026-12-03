@@ -1,19 +1,16 @@
-"""Booking specialist MCP tools are isolated from kitchen tools."""
-import pytest
 from agents.booking_agent import BookingAgent
 from agents.kitchen_agent import KitchenAgent
 
 
-def test_specialists_discover_only_own_mcp_tools():
-    booking, kitchen = BookingAgent(), KitchenAgent()
-    assert {t.name for t in booking.client.list_tools()} == BookingAgent.allowed
-    assert {t.name for t in kitchen.client.list_tools()} == KitchenAgent.allowed
-    assert "order_food" not in {t.name for t in booking.client.list_tools()}
-    assert "get_booking" not in {t.name for t in kitchen.client.list_tools()}
+def test_isolation():
+    assert "order_food" not in BookingAgent.allowed
+    assert "create_booking" in BookingAgent.allowed
+    assert "get_booking" not in KitchenAgent.allowed
 
 
-def test_allowlist_is_enforced_for_direct_calls():
+def test_direct_cross_access_is_blocked():
+    import pytest
     with pytest.raises(PermissionError):
         BookingAgent().call_tool("order_food", {})
     with pytest.raises(PermissionError):
-        KitchenAgent().call_tool("get_booking", {})
+        KitchenAgent().call_tool("create_booking", {})

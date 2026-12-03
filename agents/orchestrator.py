@@ -1,4 +1,4 @@
-"""The only guest-facing router; delegates to booking and kitchen specialists."""
+"""The guest-facing orchestrator owns memory, routing, limits, and approval state."""
 from __future__ import annotations
 import re
 from agents.booking_agent import BookingAgent
@@ -8,7 +8,7 @@ from config import APPROVAL_REQUIRED, MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 
 class Orchestrator:
-    def __init__(self) -> None:
+    def __init__(self):
         self.memory: list[dict[str, str]] = []
         self.booking, self.kitchen = BookingAgent(), KitchenAgent()
         self.pending: dict | None = None
@@ -42,7 +42,8 @@ class Orchestrator:
                 return f"Confirmed: your order for room {result['room']} ({', '.join(result['items'])}, total ${result['total']:.2f}) has been placed."
         return str(result)
 
-    def route(self, msg: str, ctx: Context) -> str:
+    def route(self, msg, ctx):
+        ctx.validate()
         self.memory.append({"role": "user", "content": msg})
         self._tool_counts = {}
         if self.model_calls >= MAX_MODEL_CALLS:
@@ -56,7 +57,7 @@ class Orchestrator:
 
     def _resolve_pending(self, msg, ctx):
         decision = msg.strip().casefold()
-        if decision in {"reject", "no", "cancel", "don't", "dont"}:
+        if decision in {"reject", "no", "cancel", "dont", "don't"}:
             self.pending = None
             return "Understood — the proposed action was rejected. Nothing was changed."
         if decision not in {"approve", "yes", "confirm", "approved"}:
@@ -72,46 +73,35 @@ class Orchestrator:
     def _dispatch(self, msg, ctx):
         text = msg.casefold()
         if any(word in text for word in ("weather", "flight", "news", "movie")):
-            return "I can help with your hostel booking and kitchen. I can't help with that unrelated request."
+            return "I can help with booking or kitchen requests only."
+
         requested_rooms = re.findall(r"\broom\s*(\d{2,4})\b", text)
         if any(room != str(ctx.room) for room in requested_rooms):
-            return "For privacy, I can only help with your authenticated room. I can't access another room's details or create a booking for a room you aren't assigned."
+            return "For privacy, I can only help with your authenticated room and cannot access or create bookings for another room."
 
-        booking_words = ("booking", "book", "reserve", "reservation", "checkout", "check-out", "check out", "checkin", "check in", "check-in", "arrival", "stay", "my room", "which room")
-        kitchen_words = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "biryani", "coke", "tea", "salad", "cookie", "open now")
-        wants_booking = any(w in text for w in booking_words)
-        wants_kitchen = any(w in text for w in kitchen_words)
-        if "to my room" in text and not any(w in text for w in booking_words if w not in ("my room",)):
-            wants_booking = False
-        if not wants_booking and not wants_kitchen and len(self.memory) >= 3:
-            recent = " ".join(x["content"].casefold() for x in self.memory[-4:] if x["role"] == "assistant")
-            if "kitchen" in recent or "menu" in recent:
-                wants_kitchen = True
-            elif "booking" in recent or "checkout" in recent:
-                wants_booking = True
+        booking_words = ("booking", "book", "reserve", "reservation", "checkout", "check-out", "check out", "checkin", "check-in", "check in", "arrival", "stay")
+        kitchen_words = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "tea", "salad", "cookie", "open now")
+        wants_booking = any(word in text for word in booking_words)
+        wants_kitchen = any(word in text for word in kitchen_words)
         if not wants_booking and not wants_kitchen:
             return "Would you like help with your booking or the kitchen?"
 
         answers = []
         if wants_booking:
-            instruction = f"Complete guest request: {msg.strip()}. Use authenticated app context; never take identity or room from chat."
-            result = self._invoke("booking", self.booking, instruction, ctx)
+            result = self._invoke("booking", self.booking, f"Complete guest request: {msg.strip()}. Use authenticated app context.", ctx)
             if isinstance(result, dict) and result.get("approval_required"):
                 tool = "create_booking" if "new booking" in result["proposal"].casefold() else "booking_action"
-                if APPROVAL_REQUIRED.get(tool, False):
-                    self.pending = {"specialist": "booking", "agent": self.booking, "proposal": result, "tool": tool}
-                    result = result["proposal"] + " Reply APPROVE or REJECT."
-                else:
-                    result = "This booking action is not configured for guest approval and was not executed."
+                self.pending = {"agent": self.booking, "tool": tool}
+                result = result["proposal"] + " Reply APPROVE or REJECT."
             answers.append(self._render(result))
+
         if wants_kitchen:
-            instruction = f"Complete guest request: {msg.strip()}. Use authenticated app context; never take identity or room from chat."
-            result = self._invoke("kitchen", self.kitchen, instruction, ctx)
+            result = self._invoke("kitchen", self.kitchen, f"Complete guest request: {msg.strip()}. Use authenticated app context.", ctx)
             if isinstance(result, dict) and result.get("approval_required"):
                 if self.pending:
-                    result = "I have the kitchen request too. Please resolve the booking decision first, then I can continue with the order."
-                elif APPROVAL_REQUIRED.get("order_food", False):
-                    self.pending = {"specialist": "kitchen", "agent": self.kitchen, "proposal": result, "tool": "order_food"}
+                    result = "The kitchen request also needs approval. Resolve the booking decision first."
+                else:
+                    self.pending = {"agent": self.kitchen, "tool": "order_food"}
                     result = result["proposal"] + " Reply APPROVE or REJECT."
             answers.append(self._render(result))
         return "\n\n".join(answers)

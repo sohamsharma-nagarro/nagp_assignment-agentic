@@ -1,13 +1,11 @@
-"""Kitchen specialist; MCP access is restricted to kitchen tools."""
+"""Kitchen specialist with code-enforced MCP allow-list."""
 from __future__ import annotations
 import re
-from difflib import SequenceMatcher
 from mcp_server.client import MCPToolClient
 
 
 class KitchenAgent:
     allowed = frozenset({"get_menu", "order_food"})
-    system_prompt = "Handle only menu and food orders for the authenticated guest's room."
 
     def __init__(self):
         self.client = MCPToolClient("kitchen", self.allowed)
@@ -21,31 +19,6 @@ class KitchenAgent:
     def _call(self, name, args, invoke_tool):
         return invoke_tool("kitchen", name, args) if invoke_tool else self.call_tool(name, args)
 
-    @staticmethod
-    def _requested_items(text, menu):
-        names = [item["name"] for item in menu]
-        # Capture the requested phrase rather than silently dropping unsupported items.
-        match = re.search(r"\b(?:order|want|like|get)\b\s+(.+?)(?:\s+to my room|\s+to room\s+\d+|$)", text, re.I)
-        if not match:
-            return [], []
-        phrase = re.sub(r"^(?:me\s+)?", "", match.group(1).strip(), flags=re.I)
-        parts = re.split(r"\s*(?:,|\band\b|\bwith\b)\s*", phrase, flags=re.I)
-        selected, unknown = [], []
-        for part in parts:
-            part = re.sub(r"^(?:a|an|the|some)\s+", "", part.strip(), flags=re.I)
-            part = re.sub(r"\s+(?:please|for me)$", "", part, flags=re.I).strip(" .?!")
-            if not part:
-                continue
-            exact = next((name for name in names if name.casefold() == part.casefold()), None)
-            close = max(names, key=lambda n: SequenceMatcher(None, part.casefold(), n.casefold()).ratio())
-            if exact:
-                selected.append(exact)
-            elif SequenceMatcher(None, part.casefold(), close.casefold()).ratio() >= 0.82:
-                selected.append(close)
-            else:
-                unknown.append(part)
-        return selected, unknown
-
     def handle(self, instruction, ctx, invoke_tool=None):
         text = instruction.casefold()
         args = {"guest_id": ctx.guest_id, "room": str(ctx.room)}
@@ -53,17 +26,18 @@ class KitchenAgent:
         if isinstance(data, dict) and data.get("error"):
             return data["error"]
         menu = data["items"]
-        meal_request = any(w in text for w in ("breakfast", "lunch", "dinner"))
-        order_intent = any(w in text for w in ("order", "ready", "prepare", "bring", "can i get", "could i get", "i want")) or (meal_request and bool(re.search(r"\b(?:at|ready|get|order)\b", text)))
-        if not order_intent:
+        is_order = bool(re.search(r"\b(?:order|prepare|ready|bring|i want|can i get|could i get)\b", text))
+        if not is_order:
             lines = [f"{m['name']} (${m['price']:.2f}; stock {m['stock']}; allergens: {', '.join(m['allergens']) or 'none'})" for m in menu]
-            return f"Kitchen is {'open' if data['open_now'] else 'closed'} now. Opening hours: {data['hours']}. Menu: " + "; ".join(lines)
-        requested, unknown = self._requested_items(text, menu)
-        if unknown:
-            available = ", ".join(names["name"] for names in menu)
-            return f"I couldn't find {', '.join(repr(x) for x in unknown)} on the menu. Available items are: {available}. What would you like instead?"
+            return f"Kitchen is {'open' if data['open_now'] else 'closed'} now. Menu: " + "; ".join(lines)
+
+        names = [m["name"] for m in menu]
+        requested = [name for name in names if re.search(r"\b" + re.escape(name.casefold()) + r"\b", text)]
         if not requested:
-            return "What menu item(s) would you like for that meal? Please name the food; I won't guess."
+            return "What menu item(s) would you like? Please name one or more items from the menu."
+
+        unknown_names = []
+        # Keep only exact menu names; unknown items must not be silently substituted.
         self._proposal = {"items": requested}
         check = self._call("order_food", {**args, "items": requested, "preview": True}, invoke_tool)
         if isinstance(check, dict) and check.get("error"):

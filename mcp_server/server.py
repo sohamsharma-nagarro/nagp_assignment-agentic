@@ -1,19 +1,21 @@
-"""MCP tool server for fictional Sunrise Hostel data."""
+"""MCP tool server for mock Sunrise Hostel data."""
 from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from fastmcp import FastMCP
+from config import KITCHEN_TIMEZONE
 
 ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
 server = FastMCP("Sunrise Hostel Tools")
 _runtime_status: dict[str, str] = {}
 _runtime_bookings: dict[str, dict] = {}
 
 
 def _read(name):
-    with (ROOT / "data" / name).open(encoding="utf-8") as f:
+    with (DATA_DIR / name).open(encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -30,7 +32,7 @@ def _booking(guest_id, room):
 
 
 def _open_now(hours):
-    now = datetime.now(ZoneInfo("Asia/Kolkata")).time()
+    now = datetime.now(ZoneInfo(KITCHEN_TIMEZONE)).time()
     return any(datetime.strptime(v["open"], "%H:%M").time() <= now < datetime.strptime(v["close"], "%H:%M").time() for v in hours.values())
 
 
@@ -43,7 +45,6 @@ async def get_booking(guest_id: str, room: str) -> dict:
 
 @server.tool
 async def booking_action(guest_id: str, room: str, action: str, when: str) -> dict:
-    """Execute a guest-approved check-in or check-out action."""
     record = _booking(guest_id, room)
     if not record:
         return {"error": "I couldn't find a booking for your authenticated guest and room."}
@@ -56,7 +57,6 @@ async def booking_action(guest_id: str, room: str, action: str, when: str) -> di
 
 @server.tool
 async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str, checkout: str) -> dict:
-    """Create a mock booking after approval, using identity and room from the app context."""
     try:
         start = datetime.strptime(checkin, "%Y-%m-%d").date()
         end = datetime.strptime(checkout, "%Y-%m-%d").date()
@@ -74,8 +74,8 @@ async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str
         other_start = datetime.strptime(other["checkin"], "%Y-%m-%d").date()
         other_end = datetime.strptime(other["checkout"], "%Y-%m-%d").date()
         if start < other_end and other_start < end:
-            return {"error": "That room is already booked for some of those dates. Please contact the front desk for availability."}
-    record = {"guest_id": guest_id, "name": guest_name, "room": str(room), "checkin": checkin, "checkout": checkout, "status": "booked"}
+            return {"error": "That room is already booked for those dates. Please choose different dates."}
+    record = {"guest_id": guest_id, "name": guest_name or "Guest", "room": str(room), "checkin": checkin, "checkout": checkout, "status": "booked"}
     _runtime_bookings[guest_id] = record
     _runtime_status.pop(guest_id, None)
     return {"status": "confirmed", "action": "create_booking", "room": str(room), "checkin": checkin, "checkout": checkout}
@@ -83,16 +83,13 @@ async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str
 
 @server.tool
 async def get_menu(guest_id: str, room: str) -> dict:
-    """Return menu, stock, allergens, hours, and kitchen availability."""
     if not _booking(guest_id, room):
         return {"error": "I couldn't verify your room booking, so I can't access kitchen service."}
-    menu, hours = _read("menu.json"), _read("kitchen_hours.json")
-    return {"items": menu, "hours": hours, "open_now": _open_now(hours)}
+    return {"items": _read("menu.json"), "hours": _read("kitchen_hours.json"), "open_now": _open_now(_read("kitchen_hours.json"))}
 
 
 @server.tool
 async def order_food(guest_id: str, room: str, items: list[str], preview: bool = False) -> dict:
-    """Validate an order or place it after approval; identity and room come from app context."""
     if not _booking(guest_id, room):
         return {"error": "I couldn't verify your room booking, so I can't place an order."}
     menu, hours = _read("menu.json"), _read("kitchen_hours.json")
@@ -107,9 +104,7 @@ async def order_food(guest_id: str, room: str, items: list[str], preview: bool =
             return {"error": f"{found['name']} is out of stock; I can't place this order."}
         selected.append(found)
     total = sum(i["price"] for i in selected)
-    if preview:
-        return {"status": "validated", "room": str(room), "items": items, "total": total}
-    return {"status": "confirmed", "room": str(room), "items": items, "total": total}
+    return {"status": "validated" if preview else "confirmed", "room": str(room), "items": items, "total": total}
 
 
 def main():
