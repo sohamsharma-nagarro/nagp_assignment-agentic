@@ -1,6 +1,7 @@
-"""Kitchen specialist with code-enforced MCP allow-list."""
+"""Kitchen specialist: menu and orders are available only in the authenticated session."""
 from __future__ import annotations
 import re
+from datetime import datetime
 from mcp_server.client import MCPToolClient
 
 
@@ -19,6 +20,12 @@ class KitchenAgent:
     def _call(self, name, args, invoke_tool):
         return invoke_tool("kitchen", name, args) if invoke_tool else self.call_tool(name, args)
 
+    @staticmethod
+    def _requested_items(text, menu):
+        names = [item["name"] for item in menu]
+        requested = [name for name in names if re.search(r"\b" + re.escape(name.casefold()) + r"\b", text)]
+        return requested
+
     def handle(self, instruction, ctx, invoke_tool=None):
         text = instruction.casefold()
         args = {"guest_id": ctx.guest_id, "room": str(ctx.room)}
@@ -31,13 +38,24 @@ class KitchenAgent:
             lines = [f"{m['name']} (${m['price']:.2f}; stock {m['stock']}; allergens: {', '.join(m['allergens']) or 'none'})" for m in menu]
             return f"Kitchen is {'open' if data['open_now'] else 'closed'} now. Menu: " + "; ".join(lines)
 
-        names = [m["name"] for m in menu]
-        requested = [name for name in names if re.search(r"\b" + re.escape(name.casefold()) + r"\b", text)]
-        if not requested:
-            return "What menu item(s) would you like? Please name one or more items from the menu."
+        requested_time = re.search(r"\b(?:at|around)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", text)
+        if requested_time:
+            hour = int(requested_time.group(1)) % 12
+            if requested_time.group(3) == "pm":
+                hour += 12
+            minute = int(requested_time.group(2) or 0)
+            requested_clock = (hour, minute)
+            for meal, period in data["hours"].items():
+                opens = datetime.strptime(period["open"], "%H:%M").time()
+                closes = datetime.strptime(period["close"], "%H:%M").time()
+                if meal.casefold() in text and not ((opens.hour, opens.minute) <= requested_clock < (closes.hour, closes.minute)):
+                    return f"The kitchen is not open for {meal} at {requested_time.group(0)} (hours: {period['open']}–{period['close']}). Scheduled future orders aren't supported yet. Would you like to order during kitchen hours?"
 
-        unknown_names = []
-        # Keep only exact menu names; unknown items must not be silently substituted.
+        requested = self._requested_items(text, menu)
+        if not requested:
+            if any(meal in text for meal in data["hours"]):
+                return "What menu item(s) would you like for that meal? I can place orders during kitchen hours, but future scheduled orders aren't supported yet."
+            return "What menu item(s) would you like? Please name one or more items from the menu."
         self._proposal = {"items": requested}
         check = self._call("order_food", {**args, "items": requested, "preview": True}, invoke_tool)
         if isinstance(check, dict) and check.get("error"):
