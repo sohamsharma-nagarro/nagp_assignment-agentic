@@ -1,7 +1,6 @@
-"""Booking specialist; only booking MCP tools are exposed to this agent."""
+"""Booking specialist; MCP access is restricted to booking tools."""
 from __future__ import annotations
 import re
-from core.context import Context
 from mcp_server.client import MCPToolClient
 
 
@@ -11,43 +10,40 @@ class BookingAgent:
 
     def __init__(self):
         self.client = MCPToolClient("booking", self.allowed)
-        self._proposal: dict | None = None
-
-    def reset_request(self):
-        pass
+        self._proposal = None
 
     def call_tool(self, name, arguments):
         if name not in self.allowed:
             raise PermissionError(f"Booking specialist is not allowed to use {name}.")
         return self.client.call(name, arguments)
 
-    def _tool(self, name, ctx):
-        return self.call_tool(name, {"guest_id": ctx.guest_id, "room": ctx.room})
+    def _call(self, name, args, invoke_tool):
+        return invoke_tool("booking", name, args) if invoke_tool else self.call_tool(name, args)
 
     def handle(self, instruction, ctx, invoke_tool=None):
-        text = instruction.lower()
-        booking = self._tool("get_booking", ctx)
+        text = instruction.casefold()
+        args = {"guest_id": ctx.guest_id, "room": str(ctx.room)}
+        booking = self._call("get_booking", args, invoke_tool)
         if isinstance(booking, dict) and booking.get("error"):
             return booking["error"]
-        wants_checkout = "checkout" in text or "check-out" in text or "check out" in text
-        wants_checkin = "check-in" in text or "checkin" in text or "check in" in text
-        if wants_checkout or wants_checkin:
-            if wants_checkout and wants_checkin:
-                return "Do you want to check in or check out?"
-            action = "checkout" if wants_checkout else "checkin"
-            if action == "checkout" and booking["status"] != "checked-in":
-                return f"I can't check you out: your booking status is {booking['status']}."
-            if action == "checkin" and booking["status"] != "booked":
-                return f"I can't check you in: your booking status is {booking['status']}."
-            time_match = re.search(r"\b(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b", text)
+
+        # A question about the checkout date is a read. Only explicit departure intent gates an action.
+        action_match = re.search(r"\b(check me out|check out(?: of)?(?: my)?(?: room)?|i(?:'ll| will)? check out|check me in|check in(?: to)?(?: my)?(?: room)?|i(?:'ll| will)? check in)\b", text)
+        if action_match:
+            action = "checkout" if "out" in action_match.group(0) else "checkin"
+            expected = "checked-in" if action == "checkout" else "booked"
+            if booking["status"] != expected:
+                return f"I can't {action} you: your booking status is {booking['status']}."
+            time_match = re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b", text)
             when = time_match.group(1).strip() if time_match else "the requested time"
             self._proposal = {"action": action, "when": when}
-            return {"approval_required": True, "proposal": f"Please confirm: {action} guest {booking['name']} from room {ctx.room} {when}."}
+            verb = "check out" if action == "checkout" else "check in"
+            return {"approval_required": True, "proposal": f"Please confirm: you want to {verb} from room {ctx.room} {when}."}
         return f"Booking for {booking['name']}: room {booking['room']}, check-in {booking['checkin']}, checkout {booking['checkout']}, status {booking['status']}."
 
-    def resume_approved(self, result, ctx, invoke_tool):
+    def resume_approved(self, ctx, invoke_tool):
         if not self._proposal:
-            return "There is no booking action awaiting approval."
-        p = self._proposal
-        self._proposal = None
-        return self.call_tool("booking_action", {"guest_id": ctx.guest_id, "room": ctx.room, "action": p["action"], "when": p["when"]})
+            return {"error": "There is no booking action awaiting approval."}
+        proposal, self._proposal = self._proposal, None
+        args = {"guest_id": ctx.guest_id, "room": str(ctx.room), **proposal}
+        return self._call("booking_action", args, invoke_tool)

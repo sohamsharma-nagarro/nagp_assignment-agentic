@@ -1,44 +1,48 @@
-"""Deterministic, session-scoped orchestrator for the Sunrise Hostel demo."""
+"""Guest-facing router. Specialists receive only complete, standalone instructions."""
 from __future__ import annotations
-
+import re
 from agents.booking_agent import BookingAgent
 from agents.kitchen_agent import KitchenAgent
 from core.context import Context
-from config import MAX_MODEL_CALLS, MAX_TOOL_CALLS
+from config import APPROVAL_REQUIRED, MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 
 class Orchestrator:
-    """The only guest-facing agent; it owns history, routing, and approvals."""
-
     def __init__(self) -> None:
         self.memory: list[dict[str, str]] = []
-        self.booking = BookingAgent()
-        self.kitchen = KitchenAgent()
+        self.booking, self.kitchen = BookingAgent(), KitchenAgent()
         self.pending: dict | None = None
         self._tool_counts: dict[str, int] = {}
-        self.model_calls = 0  # This no-API-key demo uses deterministic agents (zero model calls).
-        self._turn = 0
+        self.model_calls = 0  # Deterministic demo: no external model is configured.
 
-    def _invoke(self, name: str, agent, instruction: str, ctx: Context) -> str:
+    def _invoke(self, name, agent, instruction, ctx):
         if self._tool_counts.get(name, 0) >= MAX_TOOL_CALLS:
             return f"Safety limit reached: {name} may run at most {MAX_TOOL_CALLS} times per request."
         self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
         return agent.handle(instruction, ctx, invoke_tool=self._invoke_tool)
 
-    def _invoke_tool(self, name: str, specialist, tool_name: str, arguments: dict) -> str:
+    def _invoke_tool(self, specialist, tool_name, arguments):
         key = f"{specialist}.{tool_name}"
         if self._tool_counts.get(key, 0) >= MAX_TOOL_CALLS:
-            return f"Safety limit reached: {tool_name} may run at most {MAX_TOOL_CALLS} times per request."
+            return {"error": f"Safety limit reached: {tool_name} may run at most {MAX_TOOL_CALLS} times per request."}
         self._tool_counts[key] = self._tool_counts.get(key, 0) + 1
         agent = self.booking if specialist == "booking" else self.kitchen
         return agent.call_tool(tool_name, arguments)
 
+    @staticmethod
+    def _render(result):
+        if isinstance(result, dict):
+            if result.get("error"):
+                return result["error"]
+            if result.get("status") == "confirmed":
+                if result.get("action"):
+                    return f"Confirmed: your {result['action']} request for room {result['room']} at {result['when']} has been completed."
+                return f"Confirmed: your order for room {result['room']} ({', '.join(result['items'])}, total ${result['total']:.2f}) has been placed."
+        return str(result)
+
     def route(self, msg: str, ctx: Context) -> str:
         self.memory.append({"role": "user", "content": msg})
-        self._turn += 1
         self._tool_counts = {}
-        self.booking.reset_request()
-        self.kitchen.reset_request()
         if self.model_calls >= MAX_MODEL_CALLS:
             answer = f"Safety limit reached: no more than {MAX_MODEL_CALLS} model calls are allowed per request."
         elif self.pending:
@@ -48,58 +52,73 @@ class Orchestrator:
         self.memory.append({"role": "assistant", "content": answer})
         return answer
 
-    def _resolve_pending(self, msg: str, ctx: Context) -> str:
-        decision = msg.strip().lower()
-        if decision in {"reject", "no", "cancel", "don't"}:
+    def _resolve_pending(self, msg, ctx):
+        decision = msg.strip().casefold()
+        if decision in {"reject", "no", "cancel", "don't", "dont"}:
             self.pending = None
             return "Understood — the proposed action was rejected. Nothing was changed."
         if decision not in {"approve", "yes", "confirm", "approved"}:
             return "A proposed action is waiting for your decision. Reply APPROVE or REJECT."
         pending = self.pending
-        # Keep it pending until the specialist confirms completion; approval alone is not success.
-        result = self._invoke(pending["specialist"], pending["agent"], pending["instruction"], ctx)
-        if isinstance(result, dict) and result.get("approval_required"):
-            result = pending["agent"].resume_approved(result, ctx, self._invoke_tool)
-        if isinstance(result, dict) and result.get("approval_required"):
-            return f"{result['proposal']}\nReply APPROVE or REJECT."
+        action_tool = "booking_action" if pending["specialist"] == "booking" else "order_food"
+        if not APPROVAL_REQUIRED.get(action_tool, False):
+            self.pending = None
+            return "This action is not configured for guest approval and was not executed."
+        result = pending["agent"].resume_approved(ctx, self._invoke_tool)
         self.pending = None
-        return str(result)
+        return self._render(result)
 
-    def _dispatch(self, msg: str, ctx: Context) -> str:
-        text = msg.lower()
+    def _dispatch(self, msg, ctx):
+        text = msg.casefold()
         if any(word in text for word in ("weather", "flight", "news", "movie")):
             return "I can help with your hostel booking and kitchen. I can't help with that unrelated request."
-        booking_words = ("booking", "room", "checkout", "check out", "check-out", "checkin", "check in", "check-in", "stay", "arrival")
-        kitchen_words = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "open now")
+
+        # Any room number supplied in chat is untrusted. Never look up or reveal another guest.
+        requested_rooms = re.findall(r"\broom\s*(\d{2,4})\b", text)
+        if any(room != str(ctx.room) for room in requested_rooms):
+            return "For privacy, I can only help with the booking and orders for your authenticated room. I can't access another room's details."
+
+        booking_words = ("booking", "checkout", "check-out", "check out", "checkin", "check-in", "check in", "arrival", "stay", "my room", "which room")
+        kitchen_words = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "biryani", "coke", "tea", "salad", "cookie", "open now")
         wants_booking = any(w in text for w in booking_words)
         wants_kitchen = any(w in text for w in kitchen_words)
-        # Follow-up references inherit the previous topic without handing history to specialists.
-        if not wants_booking and not wants_kitchen and self.memory[:-1]:
-            previous = " ".join(x["content"].lower() for x in self.memory[-4:] if x["role"] == "assistant")
-            if "kitchen" in previous or "menu" in previous:
+
+        # “room” on its own (e.g. “deliver to my room”) is not booking intent.
+        if "to my room" in text and not any(w in text for w in booking_words if w not in ("my room",)):
+            wants_booking = False
+        if not wants_booking and not wants_kitchen and len(self.memory) >= 3:
+            recent = " ".join(x["content"].casefold() for x in self.memory[-4:] if x["role"] == "assistant")
+            if "kitchen" in recent or "menu" in recent:
                 wants_kitchen = True
-            elif "booking" in previous or "room" in previous:
+            elif "booking" in recent or "checkout" in recent:
                 wants_booking = True
         if not wants_booking and not wants_kitchen:
             return "Would you like help with your booking or the kitchen?"
-        outputs = []
+
+        answers = []
+        # Do not treat a checkout date question as a request to check out.
         if wants_booking:
-            # Complete, self-contained instructions: specialists have no access to this chat.
-            instruction = f"Guest asks: {msg.strip()}. Use only the authenticated guest context."
+            instruction = f"Complete guest request: {msg.strip()}. Answer only for the authenticated guest provided in context."
             result = self._invoke("booking", self.booking, instruction, ctx)
             if isinstance(result, dict) and result.get("approval_required"):
-                self.pending = {"specialist": "booking", "agent": self.booking, "instruction": instruction, "proposal": result["proposal"]}
-                result = f"{result['proposal']}\nReply APPROVE or REJECT."
-            outputs.append(str(result))
+                if not APPROVAL_REQUIRED.get("booking_action", False):
+                    answers.append("Booking actions are not currently enabled for approval, so I can't perform that action.")
+                else:
+                    self.pending = {"specialist": "booking", "agent": self.booking, "proposal": result}
+                    answers.append(result["proposal"] + " Reply APPROVE or REJECT.")
+            else:
+                answers.append(self._render(result))
         if wants_kitchen:
-            instruction = f"Guest asks: {msg.strip()}. Use only the authenticated guest context."
+            instruction = f"Complete guest request: {msg.strip()}. Use the authenticated guest and room provided in context; do not infer identity from chat."
             result = self._invoke("kitchen", self.kitchen, instruction, ctx)
             if isinstance(result, dict) and result.get("approval_required"):
-                if self.pending:
-                    # Do not silently drop either approval: make the guest resolve one action at a time.
-                    result = "The kitchen action also needs approval; I will present it after the booking decision."
+                if not APPROVAL_REQUIRED.get("order_food", False):
+                    answers.append("Orders are not currently enabled for approval, so I can't place that order.")
+                elif self.pending:
+                    answers.append("I have the kitchen request too. Please resolve the booking decision first, then I can continue with the order.")
                 else:
-                    self.pending = {"specialist": "kitchen", "agent": self.kitchen, "instruction": instruction, "proposal": result["proposal"]}
-                    result = f"{result['proposal']}\nReply APPROVE or REJECT."
-            outputs.append(str(result))
-        return "\n\n".join(outputs)
+                    self.pending = {"specialist": "kitchen", "agent": self.kitchen, "proposal": result}
+                    answers.append(result["proposal"] + " Reply APPROVE or REJECT.")
+            else:
+                answers.append(self._render(result))
+        return "\n\n".join(answers)
