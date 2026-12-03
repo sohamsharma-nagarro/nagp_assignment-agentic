@@ -1,12 +1,18 @@
-"""Minimal CLI; identity is provided by the logged-in-app context."""
+"""Minimal CLI; identity comes from the authenticated app session, not guest text."""
+import os
 from agents.orchestrator import Orchestrator
 from core.context import Context
 
 
 def main():
     bot = Orchestrator()
-    ctx = Context()  # In a real app, construct this from the authenticated session.
-    print("Sunrise Hostel concierge. Type 'quit' to leave.")
+    # Demo login profile. A real application must populate these from its verified session.
+    # Chat messages cannot modify this context.
+    ctx = Context(
+        guest_id=os.getenv("HOSTEL_GUEST_ID", "G006"),
+        room=os.getenv("HOSTEL_ROOM", "222"),
+    )
+    print(f"Sunrise Hostel concierge for room {ctx.room}. Type 'quit' to leave.")
     while True:
         try:
             message = input("You: ").strip()

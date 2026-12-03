@@ -3,5 +3,6 @@
   {"guest_id":"G002","name":"Emma Jones","room":"204","checkin":"2026-11-05","checkout":"2026-11-12","status":"checked-out"},
   {"guest_id":"G003","name":"Aarav Patel","room":"102","checkin":"2026-12-04","checkout":"2026-12-08","status":"booked"},
   {"guest_id":"G004","name":"Mia Chen","room":"411","checkin":"2026-12-02","checkout":"2026-12-07","status":"checked-in"},
-  {"guest_id":"G005","name":"Noah Kim","room":"208","checkin":"2026-12-03","checkout":"2026-12-06","status":"checked-in"}
+  {"guest_id":"G005","name":"Noah Kim","room":"208","checkin":"2026-12-03","checkout":"2026-12-06","status":"checked-in"},
+  {"guest_id":"G006","name":"Soham Sharma","room":"222","checkin":"2026-12-03","checkout":"2026-12-07","status":"booked"}
 ]

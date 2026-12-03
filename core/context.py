@@ -1,4 +1,4 @@
-"""Authenticated guest context supplied by the app, never parsed from chat."""
+"""Authenticated guest context supplied by the app, never parsed as authority from chat."""
 from dataclasses import dataclass
 
 @dataclass(frozen=True)
