@@ -1,16 +1,21 @@
-"""Booking specialist with code-enforced MCP allow-list."""
+"""Booking specialist with an isolated MCP allow-list and guest registration flow."""
 from __future__ import annotations
 import re
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from mcp_server.client import MCPToolClient
 
 
 class BookingAgent:
-    allowed = frozenset({"get_booking", "booking_action", "create_booking"})
+    allowed = frozenset({"get_booking", "booking_action", "create_booking", "register_guest"})
 
     def __init__(self):
         self.client = MCPToolClient("booking", self.allowed)
         self._proposal = None
+        self._registration_draft = None
+
+    @property
+    def has_registration_draft(self):
+        return self._registration_draft is not None
 
     def call_tool(self, name, arguments):
         if name not in self.allowed:
@@ -22,17 +27,57 @@ class BookingAgent:
 
     @staticmethod
     def _parse_explicit_iso_dates(text):
-        values = re.findall(r"\b\d{4}-\d{1,2}-\d{1,2}\b", text)
         parsed = []
-        for value in values:
+        for value in re.findall(r"\b\d{4}-\d{1,2}-\d{1,2}\b", text):
             try:
                 parsed.append(datetime.strptime(value, "%Y-%m-%d").date().isoformat())
             except ValueError:
                 continue
         return parsed[:2] if len(parsed) >= 2 else None
 
+    @staticmethod
+    def _extract_name(text):
+        match = re.search(r"\bmy name is\s+(.+)", text, re.I)
+        if not match:
+            match = re.search(r"\bi am\s+([A-Za-z][A-Za-z '\-]{0,60})", text, re.I)
+            if match and re.match(r"(?:checking|check|going|trying|looking)\b", match.group(1).strip(), re.I):
+                match = None
+        if not match:
+            match = re.search(r"\bi['’]m\s+([A-Za-z][A-Za-z '\-]{0,60})", text, re.I)
+        if match:
+            value = match.group(1)
+            value = re.split(r"\b(?:i am|i'm|i’m|checking|check in|check-in|check out|check-out|today|tomorrow|from|for)\b", value, maxsplit=1, flags=re.I)[0]
+            return " ".join(re.findall(r"[A-Za-z][A-Za-z'\-]*", value)).strip()
+        return None
+
+    def _handle_registration(self, text, ctx, invoke_tool):
+        draft = self._registration_draft or {"name": "", "checkin": "", "checkout": ""}
+        name = self._extract_name(text)
+        if name:
+            draft["name"] = name
+        dates = self._parse_explicit_iso_dates(text)
+        if dates:
+            draft["checkin"], draft["checkout"] = dates
+        self._registration_draft = draft
+        if not draft["name"]:
+            return "Welcome! What is your full name? I will assign your guest ID and an available room after you provide your stay dates."
+        if not draft["checkin"] or not draft["checkout"]:
+            return f"Thanks, {draft['name']}. What are your check-in and check-out dates? Please provide both as YYYY-MM-DD. I'll assign an available room; a room number typed in chat won't be used to select one."
+        if draft["checkin"] >= draft["checkout"]:
+            return "The check-out date must be after the check-in date. Please provide both dates again as YYYY-MM-DD."
+        result = self._call("register_guest", {"name": draft["name"], "checkin": draft["checkin"], "checkout": draft["checkout"], "preview": True}, invoke_tool)
+        if isinstance(result, dict) and result.get("error"):
+            return result["error"]
+        self._proposal = {"action": "register_guest", "name": draft["name"], "checkin": draft["checkin"], "checkout": draft["checkout"], "guest_id": result["guest_id"], "room": result["room"]}
+        self._registration_draft = None
+        return {"approval_required": True, "proposal": f"Please confirm check-in for {result['name']} from {result['checkin']} through {result['checkout']}. The system will assign guest ID {result['guest_id']} and available room {result['room']}. Reply APPROVE or REJECT."}
+
     def handle(self, instruction, ctx, invoke_tool=None):
         text = instruction.casefold()
+        wants_checkin = bool(re.search(r"\b(?:check(?:ing)?\s*[- ]?in|check me in|want to check in|trying to check in)\b", text))
+        if not ctx.authenticated and (wants_checkin or self.has_registration_draft):
+            return self._handle_registration(instruction, ctx, invoke_tool)
+
         wants_create = bool(re.search(r"\b(?:create|make|book|reserve|new)\b.{0,30}\b(?:booking|room|reservation)\b", text))
         if wants_create:
             dates = self._parse_explicit_iso_dates(text)
@@ -47,7 +92,6 @@ class BookingAgent:
         booking = self._call("get_booking", {"guest_id": ctx.guest_id, "room": str(ctx.room)}, invoke_tool)
         if isinstance(booking, dict) and booking.get("error"):
             return booking["error"]
-
         action_match = re.search(r"\b(check me out|check out|checking out|check me in|check in|checking in)\b", text)
         if action_match:
             action = "checkout" if "out" in action_match.group(0) else "checkin"
@@ -67,6 +111,12 @@ class BookingAgent:
             return {"error": "There is no booking action awaiting approval."}
         proposal, self._proposal = self._proposal, None
         action = proposal.pop("action")
+        if action == "register_guest":
+            result = self._call("register_guest", {
+                "name": proposal["name"], "checkin": proposal["checkin"], "checkout": proposal["checkout"],
+                "preview": False, "expected_guest_id": proposal["guest_id"], "expected_room": proposal["room"],
+            }, invoke_tool)
+            return result
         if action == "create_booking":
             args = {"guest_id": ctx.guest_id, "guest_name": ctx.guest_name or "Guest", "room": str(ctx.room), **proposal}
             return self._call("create_booking", args, invoke_tool)

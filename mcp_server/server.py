@@ -19,6 +19,10 @@ def _read(name):
         return json.load(f)
 
 
+def _all_bookings():
+    return _read("bookings.json") + list(_runtime_bookings.values())
+
+
 def _booking(guest_id, room):
     record = _runtime_bookings.get(guest_id)
     if record is None:
@@ -34,6 +38,30 @@ def _booking(guest_id, room):
 def _open_now(hours):
     now = datetime.now(ZoneInfo(KITCHEN_TIMEZONE)).time()
     return any(datetime.strptime(v["open"], "%H:%M").time() <= now < datetime.strptime(v["close"], "%H:%M").time() for v in hours.values())
+
+
+def _allocate_guest_and_room(checkin: str, checkout: str):
+    start, end = datetime.strptime(checkin, "%Y-%m-%d").date(), datetime.strptime(checkout, "%Y-%m-%d").date()
+    rooms = sorted({str(room) for room in _read("rooms.json")["rooms"]}, key=lambda room: (int(room), room))
+    occupied = set()
+    for booking in _all_bookings():
+        if booking["status"] not in {"booked", "checked-in"}:
+            continue
+        existing_start = datetime.strptime(booking["checkin"], "%Y-%m-%d").date()
+        existing_end = datetime.strptime(booking["checkout"], "%Y-%m-%d").date()
+        if start < existing_end and existing_start < end:
+            occupied.add(str(booking["room"]))
+    available = next((room for room in rooms if room not in occupied), None)
+    if available is None:
+        return None, None
+    ids = []
+    for booking in _all_bookings():
+        guest_id = str(booking.get("guest_id", ""))
+        if guest_id.startswith("G") and guest_id[1:].isdigit():
+            ids.append(int(guest_id[1:]))
+    next_id = max(ids, default=0) + 1
+    width = max((len(str(value)) for value in ids), default=3)
+    return f"G{next_id:0{width}d}", available
 
 
 @server.tool
@@ -56,6 +84,32 @@ async def booking_action(guest_id: str, room: str, action: str, when: str) -> di
 
 
 @server.tool
+async def register_guest(name: str, checkin: str, checkout: str, preview: bool = True,
+                         expected_guest_id: str = "", expected_room: str = "") -> dict:
+    """Preview or create a new guest booking; server assigns the next ID and free room."""
+    clean_name = " ".join(name.split()).strip()
+    if not clean_name:
+        return {"error": "Please provide the guest's name."}
+    try:
+        start = datetime.strptime(checkin, "%Y-%m-%d").date()
+        end = datetime.strptime(checkout, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return {"error": "Check-in and check-out dates must use YYYY-MM-DD."}
+    if start >= end:
+        return {"error": "The check-out date must be after the check-in date."}
+    guest_id, room = _allocate_guest_and_room(checkin, checkout)
+    if room is None:
+        return {"error": "No room is available for those dates. Please choose different dates or contact the front desk."}
+    if not preview and (expected_guest_id != guest_id or str(expected_room) != room):
+        return {"error": "Availability changed while awaiting approval. Please submit the check-in request again to see the current guest ID and room."}
+    if preview:
+        return {"status": "available", "guest_id": guest_id, "room": room, "name": clean_name, "checkin": checkin, "checkout": checkout}
+    record = {"guest_id": guest_id, "name": clean_name, "room": room, "checkin": checkin, "checkout": checkout, "status": "checked-in"}
+    _runtime_bookings[guest_id] = record
+    return {"status": "confirmed", "action": "register_guest", **record}
+
+
+@server.tool
 async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str, checkout: str) -> dict:
     try:
         start = datetime.strptime(checkin, "%Y-%m-%d").date()
@@ -67,7 +121,7 @@ async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str
     existing = _booking(guest_id, room)
     if existing and existing["status"] in {"booked", "checked-in"}:
         return {"error": "You already have an active booking. Please manage that booking instead of creating another."}
-    records = _read("bookings.json") + list(_runtime_bookings.values())
+    records = _all_bookings()
     for other in records:
         if other["room"] != str(room) or other["guest_id"] == guest_id or other["status"] == "checked-out":
             continue
@@ -85,7 +139,8 @@ async def create_booking(guest_id: str, guest_name: str, room: str, checkin: str
 async def get_menu(guest_id: str, room: str) -> dict:
     if not _booking(guest_id, room):
         return {"error": "I couldn't verify your room booking, so I can't access kitchen service."}
-    return {"items": _read("menu.json"), "hours": _read("kitchen_hours.json"), "open_now": _open_now(_read("kitchen_hours.json"))}
+    menu, hours = _read("menu.json"), _read("kitchen_hours.json")
+    return {"items": menu, "hours": hours, "open_now": _open_now(hours)}
 
 
 @server.tool
