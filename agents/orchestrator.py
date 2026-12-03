@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from agents.booking_agent import BookingAgent
 from agents.kitchen_agent import KitchenAgent
-from core.context import Context
 from config import APPROVAL_REQUIRED, MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 
@@ -52,7 +51,10 @@ class Orchestrator:
         elif self.pending:
             answer = self._resolve_pending(msg, ctx)
         elif not ctx.authenticated and not self._is_registration_input(msg):
-            answer = "To use booking or kitchen services, please start by saying you want to check in. I'll collect your name and stay dates, then assign a guest ID and an available room."
+            if re.search(r"\b(?:checkout|check\s*out|checking\s*out|check\s*[- ]?out)\b", msg, re.I):
+                answer = "I can process checkout once the app has authenticated your guest. Set HOSTEL_GUEST_ID and HOSTEL_ROOM from the verified login/session; a room number in chat is not sufficient."
+            else:
+                answer = "To use booking or kitchen services, please start by saying you want to check in. I'll collect your name and stay dates, then assign a guest ID and an available room."
         else:
             answer = self._dispatch(msg, ctx)
         self.memory.append({"role": "assistant", "content": answer})

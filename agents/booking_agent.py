@@ -92,18 +92,29 @@ class BookingAgent:
         booking = self._call("get_booking", {"guest_id": ctx.guest_id, "room": str(ctx.room)}, invoke_tool)
         if isinstance(booking, dict) and booking.get("error"):
             return booking["error"]
-        action_match = re.search(r"\b(check me out|check out|checking out|check me in|check in|checking in)\b", text)
+
+        # Accept common guest phrasing while keeping date questions read-only.
+        action_match = re.search(
+            r"\b(?:check\s*[- ]?me\s+out|check\s*out|checking\s*out|"
+            r"(?:i\s+)?(?:will\s+be\s+)?check(?:ing)?\s*out|"
+            r"check\s*[- ]?me\s+in|check\s*[- ]?in|checking\s*[- ]?in|"
+            r"(?:i\s+)?(?:will\s+be\s+)?check(?:ing)?\s*[- ]?in)\b",
+            text,
+        )
         if action_match:
-            action = "checkout" if "out" in action_match.group(0) else "checkin"
+            phrase = action_match.group(0)
+            action = "checkout" if re.search(r"\bout\b", phrase) else "checkin"
             expected = "checked-in" if action == "checkout" else "booked"
             if booking["status"] != expected:
                 verb = "check out" if action == "checkout" else "check in"
                 return f"I can't {verb}: your booking status is {booking['status']}."
             time_match = re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b", text)
-            when = time_match.group(1).strip() if time_match else "the requested time"
+            date_match = re.search(r"\b(\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}-\d{1,2}-\d{1,2})\b", text)
+            when_parts = [value.strip() for value in (date_match.group(1) if date_match else None, time_match.group(1) if time_match else None) if value]
+            when = " at ".join(when_parts) if when_parts else "the requested time"
             self._proposal = {"action": action, "when": when}
             verb = "check out" if action == "checkout" else "check in"
-            return {"approval_required": True, "proposal": f"Please confirm: you want to {verb} in room {ctx.room} at {when}."}
+            return {"approval_required": True, "proposal": f"Please confirm: you want to {verb} for your booking in room {ctx.room} {when}."}
         return f"Booking for {booking['name']}: room {booking['room']}, check-in {booking['checkin']}, checkout {booking['checkout']}, status {booking['status']}."
 
     def resume_approved(self, ctx, invoke_tool):
@@ -112,11 +123,10 @@ class BookingAgent:
         proposal, self._proposal = self._proposal, None
         action = proposal.pop("action")
         if action == "register_guest":
-            result = self._call("register_guest", {
+            return self._call("register_guest", {
                 "name": proposal["name"], "checkin": proposal["checkin"], "checkout": proposal["checkout"],
                 "preview": False, "expected_guest_id": proposal["guest_id"], "expected_room": proposal["room"],
             }, invoke_tool)
-            return result
         if action == "create_booking":
             args = {"guest_id": ctx.guest_id, "guest_name": ctx.guest_name or "Guest", "room": str(ctx.room), **proposal}
             return self._call("create_booking", args, invoke_tool)
