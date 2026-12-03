@@ -1,32 +1,36 @@
-"""The guest-facing orchestrator owns memory, routing, limits, and approval state."""
+"""Only the orchestrator talks to guests; delegates complete instructions to specialists."""
 from __future__ import annotations
 import re
+from config import APPROVAL_REQUIRED, MAX_MODEL_CALLS, MAX_TOOL_CALLS
 from agents.booking_agent import BookingAgent
 from agents.kitchen_agent import KitchenAgent
-from config import APPROVAL_REQUIRED, MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 
 class Orchestrator:
     def __init__(self):
         self.memory: list[dict[str, str]] = []
         self.booking, self.kitchen = BookingAgent(), KitchenAgent()
-        self.pending: dict | None = None
+        self.pending = None
         self._tool_counts: dict[str, int] = {}
-        self.model_calls = 0
+        self.model_calls = 0  # Deterministic implementation: no model calls are made.
 
-    def _invoke(self, name, agent, instruction, ctx):
-        if self._tool_counts.get(name, 0) >= MAX_TOOL_CALLS:
-            return f"Safety limit reached: {name} may run at most {MAX_TOOL_CALLS} times per request."
-        self._tool_counts[name] = self._tool_counts.get(name, 0) + 1
-        return agent.handle(instruction, ctx, invoke_tool=self._invoke_tool)
-
-    def _invoke_tool(self, specialist, tool_name, arguments):
-        key = f"{specialist}.{tool_name}"
+    def _invoke(self, name, specialist, instruction, ctx):
+        key = f"specialist:{name}"
         if self._tool_counts.get(key, 0) >= MAX_TOOL_CALLS:
-            return {"error": f"Safety limit reached: {tool_name} may run at most {MAX_TOOL_CALLS} times per request."}
+            return {"error": f"Safety limit reached: specialist {name} may run at most {MAX_TOOL_CALLS} times per request."}
         self._tool_counts[key] = self._tool_counts.get(key, 0) + 1
-        agent = self.booking if specialist == "booking" else self.kitchen
-        return agent.call_tool(tool_name, arguments)
+        return specialist.handle(instruction, ctx, invoke_tool=self._invoke_tool)
+
+    def _invoke_tool(self, specialist_name, tool_name, arguments):
+        key = f"tool:{tool_name}"
+        if self._tool_counts.get(key, 0) >= MAX_TOOL_CALLS:
+            return {"error": f"Safety limit reached: tool {tool_name} may run at most {MAX_TOOL_CALLS} times per request."}
+        self._tool_counts[key] = self._tool_counts.get(key, 0) + 1
+        specialist = self.booking if specialist_name == "booking" else self.kitchen
+        try:
+            return specialist.call_tool(tool_name, arguments)
+        except Exception as exc:
+            return {"error": f"The {tool_name} service failed safely: {exc}"}
 
     @staticmethod
     def _render(result):
@@ -34,38 +38,31 @@ class Orchestrator:
             if result.get("error"):
                 return result["error"]
             if result.get("status") == "confirmed":
-                if result.get("action") == "register_guest":
-                    return f"Welcome, {result['name']}! Check-in is confirmed. Your guest ID is {result['guest_id']}, and your assigned room is {result['room']} ({result['checkin']} to {result['checkout']})."
-                if result.get("action") == "create_booking":
-                    return f"Confirmed: your booking for room {result['room']} from {result['checkin']} through {result['checkout']} has been created."
-                if result.get("action"):
-                    return f"Confirmed: your {result['action']} request for room {result['room']} at {result['when']} has been completed."
-                return f"Confirmed: your order for room {result['room']} ({', '.join(result['items'])}, total ${result['total']:.2f}) has been placed."
+                if result.get("action") == "checkout":
+                    return f"Confirmed: checkout from room {result['room']} at {result['when']} is complete."
+                if result.get("action") == "checkin":
+                    return f"Confirmed: check-in to room {result['room']} at {result['when']} is complete."
+                if "items" in result:
+                    return f"Confirmed: order for room {result['room']} ({', '.join(result['items'])}, total ${result['total']:.2f}) has been placed."
         return str(result)
 
-    def route(self, msg, ctx):
-        self.memory.append({"role": "user", "content": msg})
+    def route(self, message: str, ctx) -> str:
+        self.memory.append({"role": "user", "content": message})
         self._tool_counts = {}
         if self.model_calls >= MAX_MODEL_CALLS:
-            answer = f"Safety limit reached: no more than {MAX_MODEL_CALLS} model calls are allowed per request."
+            answer = f"Safety limit reached: model calls are capped at {MAX_MODEL_CALLS} per request."
+        elif not ctx or not ctx.authenticated:
+            answer = "Please sign in with an active guest account before requesting booking or kitchen service."
         elif self.pending:
-            answer = self._resolve_pending(msg, ctx)
-        elif not ctx.authenticated and not self._is_registration_input(msg):
-            if re.search(r"\b(?:checkout|check\s*out|checking\s*out|check\s*[- ]?out)\b", msg, re.I):
-                answer = "I can process checkout once the app has authenticated your guest. Set HOSTEL_GUEST_ID and HOSTEL_ROOM from the verified login/session; a room number in chat is not sufficient."
-            else:
-                answer = "To use booking or kitchen services, please start by saying you want to check in. I'll collect your name and stay dates, then assign a guest ID and an available room."
+            answer = self._resolve_pending(message, ctx)
         else:
-            answer = self._dispatch(msg, ctx)
+            answer = self._dispatch(message, ctx)
         self.memory.append({"role": "assistant", "content": answer})
         return answer
 
-    def _is_registration_input(self, msg):
-        return self.booking.has_registration_draft or bool(re.search(r"\b(?:check(?:ing)?\s*[- ]?in|check me in|want to check in|trying to check in)\b", msg, re.I))
-
-    def _resolve_pending(self, msg, ctx):
-        decision = msg.strip().casefold()
-        if decision in {"reject", "no", "cancel", "dont", "don't"}:
+    def _resolve_pending(self, message, ctx):
+        decision = message.strip().casefold()
+        if decision in {"reject", "no", "cancel"}:
             self.pending = None
             return "Understood — the proposed action was rejected. Nothing was changed."
         if decision not in {"approve", "yes", "confirm", "approved"}:
@@ -76,44 +73,42 @@ class Orchestrator:
             return "This action is not configured for approval and was not executed."
         result = pending["agent"].resume_approved(ctx, self._invoke_tool)
         self.pending = None
-        if isinstance(result, dict) and result.get("status") == "confirmed" and result.get("action") == "register_guest":
-            ctx.authenticate(result["guest_id"], result["room"], result["name"])
         return self._render(result)
 
-    def _dispatch(self, msg, ctx):
-        text = msg.casefold()
-        if any(word in text for word in ("weather", "flight", "news", "movie")):
-            return "I can help with booking or kitchen requests only."
-        if ctx.authenticated:
-            requested_rooms = re.findall(r"\broom\s*(\d{2,4})\b", text)
-            if any(room != str(ctx.room) for room in requested_rooms):
-                return "For privacy, I can only help with your authenticated room and cannot access or create bookings for another room."
-
-        booking_words = ("booking", "book", "reserve", "reservation", "checkout", "check-out", "check out", "checkin", "check-in", "check in", "arrival", "stay")
-        kitchen_words = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "tea", "salad", "cookie", "open now")
-        wants_booking = any(word in text for word in booking_words) or self.booking.has_registration_draft
-        wants_kitchen = any(word in text for word in kitchen_words)
+    def _dispatch(self, message, ctx):
+        text = message.casefold()
+        if re.search(r"\b(?:weather|flight|news|movie)\b", text):
+            return "I can help with your hostel booking and kitchen only; I can't help with that unrelated request."
+        rooms = re.findall(r"\broom\s*(\w+)\b", text)
+        if any(room != str(ctx.room).casefold() for room in rooms):
+            return "For privacy, I can only access the booking and orders for your authenticated room."
+        booking_terms = ("booking", "checkout", "check-out", "check out", "checkin", "check-in", "check in", "room", "arrival", "stay")
+        kitchen_terms = ("kitchen", "menu", "food", "order", "breakfast", "lunch", "dinner", "coffee", "sandwich", "tea", "salad", "cookie", "open now")
+        wants_booking = any(term in text for term in booking_terms)
+        wants_kitchen = any(term in text for term in kitchen_terms)
+        if not wants_booking and not wants_kitchen:
+            previous = " ".join(entry["content"].casefold() for entry in self.memory[-4:] if entry["role"] == "assistant")
+            if "kitchen" in previous or "menu" in previous:
+                wants_kitchen = True
         if not wants_booking and not wants_kitchen:
             return "Would you like help with your booking or the kitchen?"
 
-        answers = []
+        replies = []
         if wants_booking:
-            result = self._invoke("booking", self.booking, f"Complete guest request: {msg.strip()}. Use authenticated app context; assign new guests by inventory, never by room number typed in chat.", ctx)
+            instruction = f"Handle this complete request using only authenticated guest context: {message.strip()}"
+            result = self._invoke("booking", self.booking, instruction, ctx)
             if isinstance(result, dict) and result.get("approval_required"):
-                tool = "register_guest" if "guest ID" in result["proposal"] else ("create_booking" if "new booking" in result["proposal"].casefold() else "booking_action")
-                self.pending = {"agent": self.booking, "tool": tool}
+                self.pending = {"agent": self.booking, "tool": "booking_action"}
                 result = result["proposal"] + " Reply APPROVE or REJECT."
-            answers.append(self._render(result))
+            replies.append(self._render(result))
         if wants_kitchen:
-            if not ctx.authenticated:
-                answers.append("Please complete guest check-in before using kitchen service.")
-            else:
-                result = self._invoke("kitchen", self.kitchen, f"Complete guest request: {msg.strip()}. Use authenticated app context.", ctx)
-                if isinstance(result, dict) and result.get("approval_required"):
-                    if self.pending:
-                        result = "The kitchen request also needs approval. Resolve the booking decision first."
-                    else:
-                        self.pending = {"agent": self.kitchen, "tool": "order_food"}
-                        result = result["proposal"] + " Reply APPROVE or REJECT."
-                answers.append(self._render(result))
-        return "\n\n".join(answers)
+            instruction = f"Handle this complete request using only authenticated guest context: {message.strip()}"
+            result = self._invoke("kitchen", self.kitchen, instruction, ctx)
+            if isinstance(result, dict) and result.get("approval_required"):
+                if self.pending:
+                    result = "The kitchen request also needs approval; resolve the booking decision first."
+                else:
+                    self.pending = {"agent": self.kitchen, "tool": "order_food"}
+                    result = result["proposal"] + " Reply APPROVE or REJECT."
+            replies.append(self._render(result))
+        return "\n\n".join(replies)
