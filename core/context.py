@@ -1,4 +1,7 @@
+"""Authenticated guest context supplied by the app, never parsed from chat."""
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
 class Context:
-    def __init__(self,guest_id='G001',room='305'):
-        self.guest_id=guest_id
-        self.room=room
+    guest_id: str = "G001"
+    room: str = "305"

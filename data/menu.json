@@ -1,1 +1,9 @@
-[{"id":"M1","name":"Veg Sandwich","price":7.5,"allergens":[],"stock":6},{"id":"M2","name":"Coffee","price":3,"allergens":[],"stock":15},{"id":"M3","name":"Peanut Cookie","price":2.5,"allergens":["peanuts"],"stock":8},{"id":"M5","name":"Caesar Salad","price":6.5,"allergens":[],"stock":0}]
+[
+  {"id":"M1","name":"Veg Sandwich","price":7.5,"allergens":[],"stock":6},
+  {"id":"M2","name":"Coffee","price":3.0,"allergens":[],"stock":15},
+  {"id":"M3","name":"Peanut Cookie","price":2.5,"allergens":["peanuts"],"stock":4},
+  {"id":"M4","name":"Garden Salad","price":6.0,"allergens":["sesame"],"stock":5},
+  {"id":"M5","name":"Fruit Bowl","price":4.5,"allergens":[],"stock":8},
+  {"id":"M6","name":"Cheese Toast","price":5.0,"allergens":["milk","gluten"],"stock":0},
+  {"id":"M7","name":"Masala Tea","price":2.5,"allergens":[],"stock":10}
+]
